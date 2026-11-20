@@ -3589,7 +3589,7 @@ def loan_votes_for_member(member_id):
 
 def _format_reminder_date(value):
     """Formate une date venant de PostgreSQL, SQLite, Pandas ou datetime."""
-    if value is None:
+    if value is None or pd.isna(value):
         return "Date non définie"
     if isinstance(value, datetime):
         return value.strftime("%d/%m/%Y")
@@ -4057,7 +4057,7 @@ def generate_member_pdf(member_id):
             money(due),
             money(paid),
             money(max(due-paid, 0)),
-            _format_reminder_date(r.get("payment_date")) if r.get("payment_date") else "—",
+            _format_reminder_date(r.get("payment_date")) if pd.notna(r.get("payment_date")) else "—",
             installment_status(r.get("due_date"), due, paid),
         ])
     if len(payment_data) == 1:
