@@ -2020,8 +2020,8 @@ def member_account_data_cached(member_id):
 
     member_df = read_sql(f"SELECT id, full_name, phone, monthly_target, notes, active, member_username, member_login_active, created_at FROM {mt} WHERE id=? LIMIT 1", [member_id])
     cdf = read_sql(f"SELECT c.id, c.member_id, m.full_name, c.payment_date, c.month_label, c.amount, c.note FROM {ct} c LEFT JOIN {mt} m ON m.id=c.member_id WHERE c.member_id=? ORDER BY c.payment_date DESC, c.id DESC", [member_id])
-    ldf = read_sql(f"SELECT l.id, l.member_id, m.full_name, l.loan_date, l.principal, l.interest_rate, l.total_due, l.duration_months, l.first_due_date, l.status, l.note, l.admin_approval_reason, l.admin_approved, l.admin_approved_at FROM {lt} l LEFT JOIN {mt} m ON m.id=l.member_id WHERE l.member_id=? AND l.status='Confirmé' ORDER BY l.loan_date DESC, l.id DESC", [member_id])
-    idf = read_sql(f"SELECT i.id, i.loan_id, i.installment_number, i.due_date, i.amount_due, i.amount_paid, i.payment_date, i.note FROM {it} i JOIN {lt} l ON l.id=i.loan_id WHERE l.member_id=? AND l.status='Confirmé' ORDER BY i.due_date, i.id", [member_id])
+    ldf = read_sql(f"SELECT l.id, l.member_id, m.full_name, l.loan_date, l.principal, l.interest_rate, l.total_due, l.duration_months, l.first_due_date, l.status, l.note, l.admin_approval_reason, l.admin_approved, l.admin_approved_at FROM {lt} l LEFT JOIN {mt} m ON m.id=l.member_id WHERE l.member_id=? AND l.status IN ('Confirmé','Actif','Remboursé') ORDER BY l.loan_date DESC, l.id DESC", [member_id])
+    idf = read_sql(f"SELECT i.id, i.loan_id, i.installment_number, i.due_date, i.amount_due, i.amount_paid, i.payment_date, i.note FROM {it} i JOIN {lt} l ON l.id=i.loan_id WHERE l.member_id=? AND l.status IN ('Confirmé','Actif','Remboursé') ORDER BY i.due_date, i.id", [member_id])
     rdf = read_sql(f"SELECT l.id, l.member_id, m.full_name, l.loan_date, l.principal, l.interest_rate, l.total_due, l.duration_months, l.first_due_date, l.status, l.note, l.admin_approval_reason, l.admin_approved_at FROM {lt} l LEFT JOIN {mt} m ON m.id=l.member_id WHERE l.member_id=? AND l.status IN ('Demande membre','Refusé','En attente de validation','Bloqué par un veto') ORDER BY l.loan_date DESC, l.id DESC", [member_id])
 
     cdf = _clean_contributions_df(cdf)
@@ -3134,7 +3134,7 @@ def loans(member_id=None, confirmed_only=False):
         clauses.append('l.member_id=?')
         params.append(int(member_id))
     if confirmed_only:
-        clauses.append("l.status='Confirmé'")
+        clauses.append("l.status IN ('Confirmé','Actif','Remboursé')")
     if clauses:
         query += ' WHERE ' + ' AND '.join(clauses)
     query += ' ORDER BY l.loan_date DESC,l.id DESC'
@@ -3639,6 +3639,19 @@ def contribution_message(member_name, d=None):
     )
 
 
+def contribution_receipt_message(member_name, amount, payment_date, month):
+    """Confirme clairement la réception d'une cotisation déjà enregistrée."""
+    return (
+        f"Bonjour {member_name},\n\n"
+        f"Nous vous confirmons la bonne réception de votre cotisation.\n"
+        f"Montant reçu : {money(amount)}\n"
+        f"Date de réception : {_format_reminder_date(payment_date)}\n"
+        f"Mois concerné : {month or 'non précisé'}\n\n"
+        f"Merci pour votre versement et votre participation à Épargne Étudiant.\n\n"
+        f"Cordialement,\n{ADMIN_NAME}\nÉpargne Étudiant"
+    )
+
+
 def loan_message(
     member_name,
     amount,
@@ -3842,7 +3855,9 @@ def generate_member_pdf(member_id):
 
     member = member_rows.iloc[0]
     cdf = contributions(member_id)
-    ldf = loans(member_id, confirmed_only=True)
+    # Le bulletin retrace toutes les opérations liées aux prêts du membre,
+    # y compris les demandes encore en attente ou refusées.
+    ldf = loans(member_id)
     idf = pd.DataFrame()
     try:
         loan_ids = [safe_int_id(v) for v in ldf.get("id", pd.Series(dtype=object)).tolist()] if not ldf.empty else []
@@ -3865,8 +3880,9 @@ def generate_member_pdf(member_id):
         idf["due_date"] = pd.to_datetime(idf["due_date"], errors="coerce")
         idf["payment_date"] = pd.to_datetime(idf["payment_date"], errors="coerce")
     amount_series = pd.to_numeric(cdf.get("amount", pd.Series(dtype=float)), errors="coerce").fillna(0)
-    principal_series = pd.to_numeric(ldf.get("principal", pd.Series(dtype=float)), errors="coerce").fillna(0)
-    due_series = pd.to_numeric(ldf.get("total_due", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    approved_loans = ldf[ldf.get("status", pd.Series(index=ldf.index, dtype=object)).isin(["Confirmé", "Actif", "Remboursé"])] if not ldf.empty else ldf
+    principal_series = pd.to_numeric(approved_loans.get("principal", pd.Series(dtype=float)), errors="coerce").fillna(0)
+    due_series = pd.to_numeric(approved_loans.get("total_due", pd.Series(dtype=float)), errors="coerce").fillna(0)
     total_saved = float(amount_series.sum())
     total_borrowed = float(principal_series.sum())
     total_due = float(due_series.sum())
@@ -4010,7 +4026,7 @@ def generate_member_pdf(member_id):
     story.append(Spacer(1, 6 * mm))
 
     # Emprunts.
-    story.append(Paragraph("Historique des emprunts", heading_style))
+    story.append(Paragraph("Historique des emprunts et demandes", heading_style))
     loan_data = [["Date", "Principal", "Taux", "Total dû", "Durée", "Statut"]]
     for _, row in ldf.iterrows():
         loan_data.append([
@@ -4047,11 +4063,12 @@ def generate_member_pdf(member_id):
 
     # Historique détaillé des échéances et remboursements du membre.
     story.append(Paragraph("Historique des remboursements et solde", heading_style))
-    payment_data = [["Échéance", "Date prévue", "Prévu", "Remboursé", "Reste", "Date paiement", "Statut"]]
+    payment_data = [["Emprunt", "Échéance", "Date prévue", "Prévu", "Remboursé", "Reste", "Date paiement", "Statut", "Note"]]
     for _, r in (idf.sort_values(["due_date", "id"], na_position="last") if not idf.empty else idf).iterrows():
         due = float(r.get("amount_due", 0) or 0)
         paid = float(r.get("amount_paid", 0) or 0)
         payment_data.append([
+            f"#{safe_int_id(r.get('loan_id')) or '—'}",
             str(r.get("installment_number", "")),
             _format_reminder_date(r.get("due_date")),
             money(due),
@@ -4059,10 +4076,11 @@ def generate_member_pdf(member_id):
             money(max(due-paid, 0)),
             _format_reminder_date(r.get("payment_date")) if pd.notna(r.get("payment_date")) else "—",
             installment_status(r.get("due_date"), due, paid),
+            str(r.get("note") or "—"),
         ])
     if len(payment_data) == 1:
-        payment_data.append(["—", "—", money(0), money(0), money(0), "—", "Aucun remboursement"])
-    payment_table = Table(payment_data, repeatRows=1, colWidths=[15*mm, 24*mm, 28*mm, 28*mm, 25*mm, 27*mm, 32*mm])
+        payment_data.append(["—", "—", "—", money(0), money(0), money(0), "—", "Aucune échéance enregistrée", "—"])
+    payment_table = Table(payment_data, repeatRows=1, colWidths=[13*mm, 13*mm, 22*mm, 23*mm, 23*mm, 21*mm, 23*mm, 27*mm, 18*mm])
     payment_table.setStyle(TableStyle([
         ("BACKGROUND", (0,0), (-1,0), colors.HexColor(BRAND_NAVY)),
         ("TEXTCOLOR", (0,0), (-1,0), colors.white),
@@ -4139,7 +4157,7 @@ def all_installments(confirmed_only=False):
         FROM {tables[0]} i
         JOIN {tables[1]} l ON l.id=i.loan_id
         JOIN {tables[2]} m ON m.id=l.member_id
-        {"WHERE l.status='Confirmé'" if confirmed_only else ""}
+        {"WHERE l.status IN ('Confirmé','Actif','Remboursé')" if confirmed_only else ""}
         ORDER BY i.due_date, i.id
     """)
 
@@ -5357,7 +5375,7 @@ elif page == "Rappels WhatsApp":
         member_id = member_options[selected]
         member_row = mdf[mdf['id'].map(safe_int_id)==member_id].iloc[0]
 
-        tab_c, tab_r, tab_p = st.tabs(["💰 Cotisation", "💳 Remboursement", "✍️ Remarque personnelle"])
+        tab_c, tab_r, tab_receipt, tab_p = st.tabs(["💰 Cotisation", "💳 Remboursement", "🧾 Reçu de cotisation", "✍️ Remarque personnelle"])
         with tab_c:
             msg = contribution_message(member_row['full_name'])
             st.text_area("Message prérempli", value=msg, height=170, key="contribution_reminder_msg")
@@ -5375,6 +5393,28 @@ elif page == "Rappels WhatsApp":
                 if st.button("👤 Espace membre", key="space_contribution"):
                     create_member_reminder(member_id, "cotisation", "Rappel de cotisation", msg, date.today(), False)
                     st.success("Rappel ajouté à l'espace membre.")
+
+        with tab_receipt:
+            member_contributions = contributions(member_id)
+            if member_contributions.empty:
+                st.info("Aucune cotisation enregistrée pour ce membre : aucun reçu ne peut être préparé.")
+            else:
+                receipt_options = {
+                    f"{_format_reminder_date(r.get('payment_date'))} — {money(float(pd.to_numeric(r.get('amount', 0), errors='coerce') or 0))} — {r.get('month_label') or 'Mois non précisé'} — #{safe_int_id(r.get('id'))}": r
+                    for _, r in member_contributions.iterrows()
+                }
+                receipt_label = st.selectbox("Cotisation reçue", list(receipt_options.keys()), key="whatsapp_contribution_receipt")
+                receipt_row = receipt_options[receipt_label]
+                receipt_msg = contribution_receipt_message(member_row['full_name'], receipt_row.get('amount', 0), receipt_row.get('payment_date'), receipt_row.get('month_label'))
+                st.text_area("Message de confirmation de réception", value=receipt_msg, height=190, key="contribution_receipt_msg")
+                if st.button("📱 Préparer le reçu sur WhatsApp", key="wa_contribution_receipt"):
+                    try:
+                        wa = send_whatsapp(member_row["phone"], receipt_msg)
+                        create_member_reminder(member_id, "recu_cotisation", "Reçu de réception de cotisation", receipt_msg, date.today(), True)
+                        st.success("Le reçu est prêt dans WhatsApp. Vérifiez le message puis appuyez sur Envoyer.")
+                        st.link_button("💬 Ouvrir WhatsApp et envoyer le reçu", wa["url"], use_container_width=True)
+                    except Exception as exc:
+                        st.error(str(exc))
 
         with tab_r:
             rdf = all_installments()
