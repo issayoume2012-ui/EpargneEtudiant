@@ -2290,33 +2290,33 @@ def member_account_page(member_id):
     brand_hero("Mon espace membre", f"Bienvenue {name}. Retrouvez vos opérations, vos demandes d'emprunt, vos rappels et les validations.", compact=True)
 
     contribution_state = monthly_contribution_status(member_id)
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Total cotisé", money(data["total_contributed"]))
-    c2.metric("Total emprunté", money(data["total_borrowed"]))
-    c3.metric("Remboursements reçus", money(data["total_received"]))
-    c4.metric("Reste à payer", money(data["outstanding"]))
-    c5.metric(f"Cotisation {contribution_state['month']}", contribution_state["status"])
-    if contribution_state["status"] == "À jour":
-        st.success(f"✅ Vous êtes à jour pour {contribution_state['month']} : {money(contribution_state['paid'])} versés sur {money(contribution_state['target'])}.")
-    elif contribution_state["status"] == "Non à jour":
-        st.warning(f"⚠️ Cotisation {contribution_state['month']} : {money(contribution_state['paid'])} versés sur {money(contribution_state['target'])}. Il reste {money(max(contribution_state['target']-contribution_state['paid'],0))}.")
-    else:
-        st.info("ℹ️ Aucun objectif mensuel n'est actuellement défini pour votre compte.")
-
     reminders = get_member_reminders(member_id)
     messages = get_member_messages(member_id)
     votes = loan_votes_for_member(member_id)
 
     # Navigation fixe : la sélection de la barre latérale pilote la section affichée.
-    requested_section = st.session_state.get("member_requested_section", "member_tab_1")
+    requested_section = st.session_state.get("member_requested_section", "member_home")
     section_titles = {
-        "member_tab_1": "💰 Mes cotisations", "member_tab_2": "💳 Mes emprunts",
+        "member_home": "🏠 Tableau de bord", "member_tab_1": "💰 Mes cotisations", "member_tab_2": "💳 Mes emprunts",
         "member_tab_3": "📅 Mes échéances", "member_tab_4": "📝 Demander un emprunt",
         "member_tab_5": "🔔 Mes rappels", "member_tab_6": "💬 Messages & réclamations",
         "member_tab_7": "🗳️ Votes / droit de veto", "member_tab_8": "🔐 Mon accès",
         "member_guide": "❓ Guide d'utilisation"
     }
     st.markdown(f'<div class="section-title">{section_titles.get(requested_section, "Mon espace membre")}</div>', unsafe_allow_html=True)
+    if requested_section == "member_home":
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Total cotisé", money(data["total_contributed"]))
+        c2.metric("Total emprunté", money(data["total_borrowed"]))
+        c3.metric("Remboursements reçus", money(data["total_received"]))
+        c4.metric("Reste à payer", money(data["outstanding"]))
+        c5.metric(f"Cotisation {contribution_state['month']}", contribution_state["status"])
+        if contribution_state["status"] == "À jour":
+            st.success(f"✅ Vous êtes à jour pour {contribution_state['month']} : {money(contribution_state['paid'])} versés sur {money(contribution_state['target'])}.")
+        elif contribution_state["status"] == "Non à jour":
+            st.warning(f"⚠️ Cotisation {contribution_state['month']} : {money(contribution_state['paid'])} versés sur {money(contribution_state['target'])}. Il reste {money(max(contribution_state['target']-contribution_state['paid'],0))}.")
+        else:
+            st.info("ℹ️ Aucun objectif mensuel n'est actuellement défini pour votre compte.")
     if requested_section == "member_tab_1":
         st.dataframe(data["contributions"], use_container_width=True, hide_index=True)
     if requested_section == "member_tab_2":
@@ -3808,6 +3808,50 @@ def dashboard():
     with col4:
         st.metric("Total à rembourser", money(total_due))
 
+    # Alertes prioritaires : échéances proches (7 jours) et deux mois sans cotisation.
+    st.markdown('<div class="section-title">🚨 Alertes prioritaires</div>', unsafe_allow_html=True)
+    alerts = []
+    try:
+        upcoming = all_installments(confirmed_only=True)
+        if not upcoming.empty:
+            upcoming = upcoming.copy()
+            upcoming["due_date_dt"] = pd.to_datetime(upcoming["due_date"], errors="coerce").dt.date
+            upcoming["amount_due_num"] = pd.to_numeric(upcoming["amount_due"], errors="coerce").fillna(0)
+            upcoming["amount_paid_num"] = pd.to_numeric(upcoming["amount_paid"], errors="coerce").fillna(0)
+            upcoming["reste"] = (upcoming["amount_due_num"] - upcoming["amount_paid_num"]).clip(lower=0)
+            limit_date = date.today() + timedelta(days=7)
+            near = upcoming[(upcoming["reste"] > 0.01) & upcoming["due_date_dt"].notna() & (upcoming["due_date_dt"] >= date.today()) & (upcoming["due_date_dt"] <= limit_date)]
+            for _, item in near.iterrows():
+                alerts.append({"Priorité": "🔴 Échéance proche", "Membre": item.get("full_name", "—"), "Détail": f"Échéance du {item['due_date_dt'].strftime('%d/%m/%Y')} — reste {money(item['reste'])}", "Date de tri": item["due_date_dt"]})
+    except Exception:
+        pass
+
+    # Deux mois calendaires consécutifs sans versement (cotisation mensuelle).
+    first_month = date.today().replace(day=1)
+    previous_month = add_months(first_month, -1)
+    two_months_before = add_months(first_month, -2)
+    if not cdf.empty:
+        contrib_dates = cdf.copy()
+        contrib_dates["payment_date_dt"] = pd.to_datetime(contrib_dates.get("payment_date"), errors="coerce")
+    else:
+        contrib_dates = pd.DataFrame(columns=["member_id", "payment_date_dt"])
+    for _, member in mdf.iterrows():
+        mid = safe_int_id(member.get("id"))
+        if mid is None:
+            continue
+        member_payments = contrib_dates[contrib_dates["member_id"] == mid] if not contrib_dates.empty else contrib_dates
+        month_keys = set(member_payments["payment_date_dt"].dropna().dt.strftime("%Y-%m").tolist()) if not member_payments.empty else set()
+        prev_key = previous_month.strftime("%Y-%m")
+        prev2_key = two_months_before.strftime("%Y-%m")
+        if prev_key not in month_keys and prev2_key not in month_keys:
+            alerts.append({"Priorité": "🟠 2 mois sans cotisation", "Membre": member.get("full_name", "—"), "Détail": f"Aucun versement en {month_label(previous_month)} et {month_label(two_months_before)}", "Date de tri": previous_month})
+
+    if alerts:
+        alert_df = pd.DataFrame(alerts).sort_values("Date de tri", ascending=True).drop(columns=["Date de tri"])
+        st.dataframe(alert_df, use_container_width=True, hide_index=True)
+    else:
+        st.success("Aucune échéance à moins de 7 jours et aucun membre sans cotisation pendant deux mois consécutifs.")
+
     st.markdown('<div class="section-title">📊 Résumé des membres</div>', unsafe_allow_html=True)
 
     rows = []
@@ -4117,20 +4161,27 @@ def generate_member_pdf(member_id):
             small_style,
         )
     )
+    story.append(Spacer(1, 5 * mm))
+    story.append(Paragraph("Signature de l'administrateur", small_style))
+    story.append(Spacer(1, 3 * mm))
+    story.append(Paragraph("<b>Abdou Latif Diouf</b>", ParagraphStyle("MemberSignature", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=12, textColor=colors.HexColor(BRAND_NAVY))))
 
     def draw_footer(canvas, doc):
         canvas.saveState()
+        page_w, page_h = A4
+        canvas.setFillColor(colors.HexColor(BRAND_NAVY))
+        canvas.rect(0, page_h - 5 * mm, page_w, 5 * mm, stroke=0, fill=1)
+        canvas.setFillColor(colors.HexColor(BRAND_PINK))
+        canvas.rect(0, page_h - 6.5 * mm, page_w * 0.34, 1.5 * mm, stroke=0, fill=1)
         canvas.setStrokeColor(colors.HexColor(BRAND_BLUE))
-        canvas.setLineWidth(1)
-        canvas.line(13 * mm, 9 * mm, A4[0] - 13 * mm, 9 * mm)
+        canvas.setLineWidth(1.1)
+        canvas.line(13 * mm, 11 * mm, page_w - 13 * mm, 11 * mm)
+        canvas.setFont("Helvetica-Bold", 7.5)
+        canvas.setFillColor(colors.HexColor(BRAND_NAVY))
+        canvas.drawString(13 * mm, 6.5 * mm, "ÉPARGNE ÉTUDIANT  •  PETITS EFFORTS, GRANDS PROJETS")
         canvas.setFont("Helvetica", 7.5)
         canvas.setFillColor(colors.HexColor("#687A90"))
-        canvas.drawString(13 * mm, 5.5 * mm, "Épargne Étudiant — Petits efforts, grands projets")
-        canvas.drawRightString(
-            A4[0] - 13 * mm,
-            5.5 * mm,
-            f"Page {doc.page}",
-        )
+        canvas.drawRightString(page_w - 13 * mm, 6.5 * mm, f"Page {doc.page}")
         canvas.restoreState()
 
     doc.build(story, onFirstPage=draw_footer, onLaterPages=draw_footer)
@@ -4465,13 +4516,27 @@ def generate_global_pdf():
         ("VALIGN", (0,0), (-1,-1), "TOP"),
     ]))
     story.append(it)
+    story.append(Spacer(1, 7 * mm))
+    story.append(Paragraph("Signature de l'administrateur", small))
+    story.append(Spacer(1, 2 * mm))
+    story.append(Paragraph("<b>Abdou Latif Diouf</b>", ParagraphStyle("GlobalSignature", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=12, textColor=colors.HexColor(BRAND_NAVY))))
 
     def footer(canvas, doc):
         canvas.saveState()
+        page_w, page_h = landscape(A4)
+        canvas.setFillColor(colors.HexColor(BRAND_NAVY))
+        canvas.rect(0, page_h - 5 * mm, page_w, 5 * mm, stroke=0, fill=1)
+        canvas.setFillColor(colors.HexColor(BRAND_GOLD))
+        canvas.rect(0, page_h - 6.5 * mm, page_w * 0.28, 1.5 * mm, stroke=0, fill=1)
+        canvas.setStrokeColor(colors.HexColor(BRAND_BLUE))
+        canvas.setLineWidth(1.1)
+        canvas.line(10 * mm, 10 * mm, page_w - 10 * mm, 10 * mm)
+        canvas.setFont("Helvetica-Bold", 7)
+        canvas.setFillColor(colors.HexColor(BRAND_NAVY))
+        canvas.drawString(10 * mm, 5.5 * mm, "ÉPARGNE ÉTUDIANT  •  RAPPORT GLOBAL")
         canvas.setFont("Helvetica", 7)
         canvas.setFillColor(colors.HexColor("#687A90"))
-        canvas.drawString(10 * mm, 6 * mm, "Épargne Étudiant — Rapport global")
-        canvas.drawRightString(landscape(A4)[0] - 10 * mm, 6 * mm, f"Page {doc.page}")
+        canvas.drawRightString(page_w - 10 * mm, 5.5 * mm, f"Page {doc.page}")
         canvas.restoreState()
 
     doc.build(story, onFirstPage=footer, onLaterPages=footer)
@@ -4766,7 +4831,7 @@ if user_role == "member":
         "🗳️ Votes / droit de veto", "🔐 Mon accès", "❓ Guide",
     ]
     member_page_map = {
-        "🏠 Accueil": "member_tab_1", "💰 Mes cotisations": "member_tab_1",
+        "🏠 Accueil": "member_home", "💰 Mes cotisations": "member_tab_1",
         "💳 Mes emprunts": "member_tab_2", "📅 Mes échéances": "member_tab_3",
         "📝 Demander un emprunt": "member_tab_4", "🔔 Mes rappels": "member_tab_5",
         "💬 Messages & réclamations": "member_tab_6", "🗳️ Votes / droit de veto": "member_tab_7",
@@ -4812,7 +4877,7 @@ if user_role == "member":
             unsafe_allow_html=True,
         )
     st.markdown('</div>', unsafe_allow_html=True)
-    st.session_state["member_requested_section"] = member_page_map.get(member_page, "member_tab_1")
+    st.session_state["member_requested_section"] = member_page_map.get(member_page, "member_home")
     page = "Mon compte"
 
 else:
@@ -5375,7 +5440,7 @@ elif page == "Rappels WhatsApp":
         member_id = member_options[selected]
         member_row = mdf[mdf['id'].map(safe_int_id)==member_id].iloc[0]
 
-        tab_c, tab_r, tab_receipt, tab_p = st.tabs(["💰 Cotisation", "💳 Remboursement", "🧾 Reçu de cotisation", "✍️ Remarque personnelle"])
+        tab_c, tab_r, tab_receipt, tab_installment_receipt, tab_p = st.tabs(["💰 Cotisation", "💳 Remboursement", "🧾 Reçu de cotisation", "✅ Réception d'échéance", "✍️ Remarque personnelle"])
         with tab_c:
             msg = contribution_message(member_row['full_name'])
             st.text_area("Message prérempli", value=msg, height=170, key="contribution_reminder_msg")
@@ -5415,6 +5480,46 @@ elif page == "Rappels WhatsApp":
                         st.link_button("💬 Ouvrir WhatsApp et envoyer le reçu", wa["url"], use_container_width=True)
                     except Exception as exc:
                         st.error(str(exc))
+
+        with tab_installment_receipt:
+            paid_installments = all_installments()
+            if paid_installments.empty:
+                st.info("Aucun remboursement enregistré pour le moment.")
+            else:
+                paid_installments = paid_installments[paid_installments["member_id"].map(safe_int_id) == member_id].copy()
+                paid_installments["amount_paid_num"] = pd.to_numeric(paid_installments.get("amount_paid"), errors="coerce").fillna(0)
+                paid_installments = paid_installments[paid_installments["amount_paid_num"] > 0.01]
+                if paid_installments.empty:
+                    st.info("Aucune somme reçue sur les échéances de ce membre.")
+                else:
+                    paid_options = {
+                        f"Échéance #{int(r['installment_number'])} — reçu {money(r['amount_paid_num'])} — {r.get('payment_date') or r.get('due_date')}": r
+                        for _, r in paid_installments.iterrows()
+                    }
+                    paid_label = st.selectbox("Somme déjà reçue", list(paid_options.keys()), key="reminder_paid_installment")
+                    paid_row = paid_options[paid_label]
+                    received_msg = (
+                        f"Bonjour {member_row['full_name']},\n\n"
+                        f"Nous vous confirmons la réception de votre remboursement de {money(paid_row['amount_paid_num'])} "
+                        f"pour l'échéance n°{int(paid_row['installment_number'])}.\n"
+                        f"Date de réception : {_format_reminder_date(paid_row.get('payment_date') or paid_row.get('due_date'))}.\n\n"
+                        f"Merci pour votre diligence et votre engagement.\n\nCordialement,\n{ADMIN_NAME}\nÉpargne Étudiant"
+                    )
+                    st.text_area("Message de confirmation de réception", value=received_msg, height=170, key="paid_installment_receipt_msg")
+                    rc1, rc2 = st.columns(2)
+                    with rc1:
+                        if st.button("📱 WhatsApp", key="wa_paid_installment_receipt"):
+                            try:
+                                wa = send_whatsapp(member_row["phone"], received_msg)
+                                create_member_reminder(member_id, "recu_remboursement", "Confirmation de réception d'échéance", received_msg, date.today(), True)
+                                st.success("La confirmation est prête dans WhatsApp. Vérifiez puis appuyez sur Envoyer.")
+                                st.link_button("💬 Ouvrir WhatsApp", wa["url"], use_container_width=True)
+                            except Exception as exc:
+                                st.error(str(exc))
+                    with rc2:
+                        if st.button("👤 Espace membre", key="space_paid_installment_receipt"):
+                            create_member_reminder(member_id, "recu_remboursement", "Confirmation de réception d'échéance", received_msg, date.today(), False)
+                            st.success("Confirmation ajoutée à l'espace membre.")
 
         with tab_r:
             rdf = all_installments()
